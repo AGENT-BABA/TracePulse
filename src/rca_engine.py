@@ -1,22 +1,38 @@
-"""Incident Grouping and Root-Cause Analysis (RCA) Engine for TracePulse.
+"""Incident Grouping, Anomaly Fingerprinting, and Root-Cause Analysis (RCA) Engine.
 
-Deduplicates contiguous anomalous log occurrences into distinct incident windows
-and generates structured Pydantic diagnostics using modern OpenAI API or
-a robust deterministic rule-based fallback analyzer.
+Deduplicates contiguous anomalous log occurrences into distinct incident windows,
+fingerprints normalized anomaly templates via SHA-256 to eliminate duplicate LLM calls,
+and generates structured Pydantic diagnostics with deterministic heuristic fallback.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from datetime import datetime
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Union
 from dotenv import load_dotenv
 import pandas as pd
 from pydantic import BaseModel, Field
 
+from src.parser import LogParser
+
 # Load environment variables if available
 load_dotenv()
+
+
+class DeduplicatedAnomaly(BaseModel):
+    """Represents a unique normalized anomaly pattern grouped by SHA-256 fingerprint."""
+
+    fingerprint: str = Field(description="Deterministic SHA-256 hex digest of normalized template")
+    normalized_template: str = Field(description="Log template with dynamic tokens replaced")
+    occurrence_count: int = Field(ge=1, description="Number of matching anomaly occurrences")
+    sample_raw_log: str = Field(description="Representative raw log line for this pattern")
+    service: str = Field(default="unknown-service", description="Impacted microservice")
+    status_codes: List[int] = Field(default_factory=list)
+    avg_latency_ms: float = Field(default=0.0)
+    max_latency_ms: float = Field(default=0.0)
 
 
 class IncidentReport(BaseModel):
@@ -42,6 +58,114 @@ class IncidentReport(BaseModel):
         le=1.0,
         description="Confidence score of the diagnosis between 0.0 and 1.0",
     )
+    fingerprint: str = Field(
+        default="",
+        description="SHA-256 fingerprint of the normalized anomaly template",
+    )
+    occurrence_count: int = Field(
+        default=1,
+        ge=1,
+        description="Total occurrences of this anomaly fingerprint",
+    )
+
+
+def normalize_anomaly_template(text: str) -> str:
+    """Normalize dynamic tokens (<TS>, <IP>, <UUID>, <HEX>, <NUM>) in anomaly text."""
+    return LogParser.normalize_message_template(text)
+
+
+def compute_fingerprint(normalized_template: str) -> str:
+    """Compute deterministic SHA-256 hex fingerprint for a normalized template."""
+    return hashlib.sha256(normalized_template.encode("utf-8")).hexdigest()
+
+
+def deduplicate_anomalies(
+    anomalies: Union[pd.DataFrame, List[str]],
+) -> List[DeduplicatedAnomaly]:
+    """Group identical anomalies by SHA-256 fingerprint of their normalized template.
+
+    Supports both parsed anomaly DataFrames and raw log line lists.
+    """
+    if isinstance(anomalies, list):
+        if not anomalies:
+            return []
+        grouped: Dict[str, Dict[str, Any]] = {}
+        for raw_log in anomalies:
+            norm = normalize_anomaly_template(raw_log)
+            fp = compute_fingerprint(norm)
+            if fp not in grouped:
+                grouped[fp] = {
+                    "fingerprint": fp,
+                    "normalized_template": norm,
+                    "occurrence_count": 1,
+                    "sample_raw_log": raw_log,
+                }
+            else:
+                grouped[fp]["occurrence_count"] += 1
+        return [
+            DeduplicatedAnomaly(**entry)
+            for entry in sorted(grouped.values(), key=lambda e: -e["occurrence_count"])
+        ]
+
+    if anomalies.empty:
+        return []
+
+    df = anomalies
+    has_raw = "raw_line" in df.columns
+    has_service = "service" in df.columns
+    has_status = "status_code" in df.columns
+    has_latency = "latency_ms" in df.columns
+
+    # Normalize unique messages once for speed
+    unique_msgs = df["message"].unique()
+    msg_norm_map = {m: normalize_anomaly_template(str(m)) for m in unique_msgs}
+
+    grouped_df: Dict[str, Dict[str, Any]] = {}
+    for idx, row in df.iterrows():
+        svc = str(row["service"]) if has_service else "unknown-service"
+        msg = str(row["message"])
+        norm_msg = msg_norm_map[msg]
+        norm_key = f"{svc} | {norm_msg}" if has_service else norm_msg
+        fp = compute_fingerprint(norm_key)
+        raw_sample = str(row["raw_line"]) if has_raw else msg
+        status_val = int(row["status_code"]) if has_status else 200
+        lat_val = float(row["latency_ms"]) if has_latency else 0.0
+
+        if fp not in grouped_df:
+            grouped_df[fp] = {
+                "fingerprint": fp,
+                "normalized_template": norm_key,
+                "occurrence_count": 1,
+                "sample_raw_log": raw_sample,
+                "service": svc,
+                "status_codes": {status_val},
+                "lat_sum": lat_val,
+                "max_latency_ms": lat_val,
+            }
+        else:
+            entry = grouped_df[fp]
+            entry["occurrence_count"] += 1
+            entry["status_codes"].add(status_val)
+            entry["lat_sum"] += lat_val
+            if lat_val > entry["max_latency_ms"]:
+                entry["max_latency_ms"] = lat_val
+
+    results: List[DeduplicatedAnomaly] = []
+    for entry in sorted(grouped_df.values(), key=lambda e: -e["occurrence_count"]):
+        count = entry["occurrence_count"]
+        results.append(
+            DeduplicatedAnomaly(
+                fingerprint=entry["fingerprint"],
+                normalized_template=entry["normalized_template"],
+                occurrence_count=count,
+                sample_raw_log=entry["sample_raw_log"],
+                service=entry["service"],
+                status_codes=sorted(entry["status_codes"]),
+                avg_latency_ms=round(entry["lat_sum"] / count, 2),
+                max_latency_ms=round(entry["max_latency_ms"], 2),
+            )
+        )
+    return results
 
 
 class IncidentWindow:
@@ -65,7 +189,23 @@ class IncidentWindow:
             self.status_codes: List[int] = sorted(list(set(logs["status_code"].tolist())))
             modes = logs["status_code"].mode()
             self.dominant_status: int = int(modes[0]) if not modes.empty else 200
-            self.sample_messages: List[str] = logs["message"].head(8).tolist()
+
+            self.deduplicated_anomalies: List[DeduplicatedAnomaly] = deduplicate_anomalies(logs)
+            self.sample_messages: List[str] = [
+                d.sample_raw_log for d in self.deduplicated_anomalies[:8]
+            ]
+            # Deterministic cluster fingerprint derived from sorted unique pattern fingerprints
+            unique_fps = sorted(d.fingerprint for d in self.deduplicated_anomalies)
+            self.fingerprint: str = (
+                unique_fps[0]
+                if len(unique_fps) == 1
+                else compute_fingerprint("|".join(unique_fps))
+            )
+            self.normalized_template: str = (
+                self.deduplicated_anomalies[0].normalized_template
+                if self.deduplicated_anomalies
+                else ""
+            )
         else:
             now = datetime.now()
             self.start_time = now
@@ -75,25 +215,40 @@ class IncidentWindow:
             self.max_latency = 0.0
             self.status_codes = []
             self.dominant_status = 200
+            self.deduplicated_anomalies = []
             self.sample_messages = []
+            self.fingerprint = ""
+            self.normalized_template = ""
 
     def duration_seconds(self) -> float:
         """Calculate incident duration in seconds."""
         return max(1.0, (self.end_time - self.start_time).total_seconds())
 
-    def to_summary_dict(self) -> Dict[str, Any]:
-        """Convert incident window into summary dict for LLM prompting or reporting."""
+    def to_summary_dict(self, total_occurrences: Optional[int] = None) -> Dict[str, Any]:
+        """Convert incident window into deduplicated summary dict for LLM prompting."""
+        occ_count = total_occurrences if total_occurrences is not None else self.log_count
         return {
             "incident_id": self.incident_id,
             "service": self.service,
+            "fingerprint": self.fingerprint,
             "start_time": self.start_time.strftime("%Y-%m-%d %H:%M:%S"),
             "end_time": self.end_time.strftime("%Y-%m-%d %H:%M:%S"),
             "duration_sec": self.duration_seconds(),
             "log_count": self.log_count,
+            "occurrence_count": occ_count,
             "avg_latency_ms": self.avg_latency,
             "max_latency_ms": self.max_latency,
             "status_codes": self.status_codes,
             "dominant_status": self.dominant_status,
+            "deduplicated_patterns": [
+                {
+                    "fingerprint": d.fingerprint[:12],
+                    "occurrence_count": d.occurrence_count,
+                    "normalized_template": d.normalized_template,
+                    "sample_raw_log": d.sample_raw_log,
+                }
+                for d in self.deduplicated_anomalies[:8]
+            ],
             "sample_messages": self.sample_messages,
         }
 
@@ -173,10 +328,17 @@ class RCAEngine:
             return False
         return True
 
-    def _fallback_diagnose(self, incident: IncidentWindow) -> IncidentReport:
+    def _fallback_diagnose(
+        self,
+        incident: IncidentWindow,
+        occurrence_count: Optional[int] = None,
+    ) -> IncidentReport:
         """Deterministic, rule-based RCA analyzer when LLM API is unavailable."""
         all_text = " ".join(incident.sample_messages).lower()
         service = incident.service
+        occ_count = occurrence_count if occurrence_count is not None else incident.log_count
+        occ_count = max(1, occ_count)
+        recurring_note = f" (recurring across {occ_count} occurrences)" if occ_count > 1 else ""
 
         # Heuristic 1: Memory Leak / JVM Heap Exhaustion
         if (
@@ -190,7 +352,7 @@ class RCAEngine:
                 incident_title=f"JVM Memory Leak and Heap Exhaustion on {service}",
                 severity="CRITICAL",
                 root_cause=(
-                    f"Progressive heap memory depletion leading to OutOfMemoryError: Java heap space on {service}. "
+                    f"Progressive heap memory depletion leading to OutOfMemoryError: Java heap space on {service}{recurring_note}. "
                     f"Garbage collection overhead limit exceeded as Eden and Tenured generations reached 98%+ saturation, "
                     f"causing cascading thread death and severe latency degradation up to {incident.max_latency}ms."
                 ),
@@ -201,6 +363,8 @@ class RCAEngine:
                     "Restart the compromised container instances and implement batch-size caps on PaymentDispatcher queue processing.",
                 ],
                 confidence_score=0.97,
+                fingerprint=incident.fingerprint,
+                occurrence_count=occ_count,
             )
 
         # Heuristic 2: Credential Stuffing / Auth Spike
@@ -216,7 +380,7 @@ class RCAEngine:
                 incident_title=f"Distributed Credential Stuffing Attack on {service}",
                 severity="HIGH",
                 root_cause=(
-                    f"High-frequency burst of unauthorized authentication attempts (HTTP 401) targeting {service}. "
+                    f"High-frequency burst of unauthorized authentication attempts (HTTP 401) targeting {service}{recurring_note}. "
                     f"Repetitive invalid credentials detected from automated sources attempting dictionary credential stuffing."
                 ),
                 affected_components=[service, "API Gateway Rate Limiter", "Auth Provider Redis Store", "WAF Ruleset"],
@@ -226,6 +390,8 @@ class RCAEngine:
                     "Revoke affected sessions and enforce multi-factor authentication (MFA) reset notifications for targeted users.",
                 ],
                 confidence_score=0.94,
+                fingerprint=incident.fingerprint,
+                occurrence_count=occ_count,
             )
 
         # Heuristic 3: Database Connection Pool Exhaustion
@@ -239,7 +405,7 @@ class RCAEngine:
                 incident_title=f"Database Connection Pool Saturation on {service}",
                 severity="CRITICAL",
                 root_cause=(
-                    f"The connection pool (e.g. HikariPool) on {service} was completely exhausted "
+                    f"The connection pool (e.g. HikariPool) on {service} was completely exhausted{recurring_note} "
                     f"with active connections maxed out. Incoming worker threads blocked waiting for an idle "
                     f"connection until SQLTransientConnectionException timeouts were triggered with latency up to {incident.max_latency}ms."
                 ),
@@ -250,6 +416,8 @@ class RCAEngine:
                     "Deploy PgBouncer / RDS Proxy to multiplex database client connections and absorb burst spikes.",
                 ],
                 confidence_score=0.96,
+                fingerprint=incident.fingerprint,
+                occurrence_count=occ_count,
             )
 
         # General High Latency / Service Degradation Fallback
@@ -261,7 +429,7 @@ class RCAEngine:
             incident_title=f"Service Latency Degradation & Elevated Error Rate on {service}",
             severity=severity_tier,
             root_cause=(
-                f"Statistical anomaly cluster detected on {service} with {incident.log_count} anomalous events, "
+                f"Statistical anomaly cluster detected on {service} with {occ_count} anomalous events, "
                 f"average latency of {incident.avg_latency}ms (peak {incident.max_latency}ms), and status code {incident.dominant_status}."
             ),
             affected_components=[service, "Upstream Load Balancer", "Service Mesh Envoy Proxy"],
@@ -271,40 +439,51 @@ class RCAEngine:
                 "Verify downstream network connectivity and circuit breaker configuration.",
             ],
             confidence_score=0.88,
+            fingerprint=incident.fingerprint,
+            occurrence_count=occ_count,
         )
 
     def diagnose_incident(
         self,
         incident: IncidentWindow,
         force_heuristic: bool = False,
+        occurrence_count: Optional[int] = None,
     ) -> IncidentReport:
-        """Diagnose an incident using OpenAI API structured outputs, with seamless fallback."""
+        """Diagnose an incident using deduplicated anomaly templates via LLM, with fallback."""
+        occ_count = max(1, occurrence_count if occurrence_count is not None else incident.log_count)
+
         if force_heuristic or not self.is_api_configured():
-            return self._fallback_diagnose(incident)
+            return self._fallback_diagnose(incident, occurrence_count=occ_count)
 
         try:
             from openai import OpenAI
 
             client = OpenAI(api_key=self.api_key, base_url=self.base_url)
 
-            summary = incident.to_summary_dict()
+            summary = incident.to_summary_dict(total_occurrences=occ_count)
             system_prompt = (
                 "You are an expert Site Reliability Engineer (SRE) and distributed systems root-cause analyst. "
-                "Analyze the provided anomalous incident window telemetry and return a structured JSON diagnostic "
-                "conforming exactly to the IncidentReport schema."
+                "Analyze the deduplicated anomalous incident telemetry (including SHA-256 fingerprint, occurrence count, "
+                "and sample raw logs) and return a structured JSON diagnostic conforming to the IncidentReport schema. "
+                "Explicitly account for recurring occurrence counts when assessing impact and root cause."
+            )
+            patterns_block = "\n".join(
+                f"  * [Count: {p['occurrence_count']}x | FP: {p['fingerprint']}] Template: {p['normalized_template']}\n"
+                f"    Sample Raw Log: {p['sample_raw_log']}"
+                for p in summary["deduplicated_patterns"]
             )
             user_prompt = (
-                f"Analyze this anomalous incident window:\n"
+                f"Analyze this deduplicated anomalous incident:\n"
                 f"- Incident ID: {summary['incident_id']}\n"
+                f"- Fingerprint (SHA-256): {summary['fingerprint']}\n"
                 f"- Service: {summary['service']}\n"
                 f"- Duration: {summary['duration_sec']} seconds\n"
-                f"- Anomalous Log Count: {summary['log_count']}\n"
+                f"- Total Recurring Occurrence Count: {summary['occurrence_count']}\n"
                 f"- Latency: Average {summary['avg_latency_ms']}ms, Max {summary['max_latency_ms']}ms\n"
                 f"- Status Codes: {summary['status_codes']} (Dominant: {summary['dominant_status']})\n"
-                f"- Sample Log Messages:\n"
-                + "\n".join(f"  * {m}" for m in summary["sample_messages"])
-                + "\n\nProvide an incident title, severity (LOW, MEDIUM, HIGH, CRITICAL), concise root cause explanation, "
-                "affected components, and exactly 3 concrete engineering remediation steps."
+                f"- Deduplicated Anomaly Patterns & Sample Logs:\n{patterns_block}\n\n"
+                "Provide an incident title, severity (LOW, MEDIUM, HIGH, CRITICAL), concise root cause explanation "
+                "highlighting recurring frequency if > 1, affected components, and exactly 3 concrete engineering remediation steps."
             )
 
             # Try structured outputs using client.beta.chat.completions.parse
@@ -320,7 +499,13 @@ class RCAEngine:
                 )
                 report = response.choices[0].message.parsed
                 if report:
-                    return report
+                    return report.model_copy(
+                        update={
+                            "incident_id": incident.incident_id,
+                            "fingerprint": incident.fingerprint,
+                            "occurrence_count": occ_count,
+                        }
+                    )
             except Exception:
                 pass
 
@@ -337,19 +522,89 @@ class RCAEngine:
             content = response.choices[0].message.content or "{}"
             data = json.loads(content)
             data["incident_id"] = incident.incident_id
+            data["fingerprint"] = incident.fingerprint
+            data["occurrence_count"] = occ_count
             return IncidentReport(**data)
 
         except Exception:
-            # If any API error occurs (auth, quota, network, parse error), fallback gracefully
-            return self._fallback_diagnose(incident)
+            return self._fallback_diagnose(incident, occurrence_count=occ_count)
 
     def analyze_all_incidents(
         self,
         incidents: List[IncidentWindow],
         force_heuristic: bool = False,
     ) -> List[IncidentReport]:
-        """Diagnose all grouped incident windows."""
-        return [
-            self.diagnose_incident(inc, force_heuristic=force_heuristic)
-            for inc in incidents
-        ]
+        """Diagnose all grouped incident windows, calling the LLM at most once per unique fingerprint."""
+        if not incidents:
+            return []
+
+        # Aggregate total occurrences per fingerprint across all incident windows
+        fp_totals: Dict[str, int] = {}
+        for inc in incidents:
+            fp = inc.fingerprint or inc.incident_id
+            fp_totals[fp] = fp_totals.get(fp, 0) + inc.log_count
+
+        report_cache: Dict[str, IncidentReport] = {}
+        reports: List[IncidentReport] = []
+
+        for inc in incidents:
+            fp = inc.fingerprint or inc.incident_id
+            total_occ = fp_totals[fp]
+            if fp not in report_cache:
+                report_cache[fp] = self.diagnose_incident(
+                    inc,
+                    force_heuristic=force_heuristic,
+                    occurrence_count=total_occ,
+                )
+            cached = report_cache[fp]
+            reports.append(
+                cached.model_copy(
+                    update={
+                        "incident_id": inc.incident_id,
+                        "fingerprint": inc.fingerprint,
+                        "occurrence_count": total_occ,
+                    }
+                )
+            )
+
+        return reports
+
+    def diagnose_deduplicated_anomalies(
+        self,
+        anomalies: Union[pd.DataFrame, List[str]],
+        force_heuristic: bool = False,
+    ) -> List[IncidentReport]:
+        """Deduplicate anomalies by SHA-256 fingerprint and run RCA once per unique pattern."""
+        deduped = deduplicate_anomalies(anomalies)
+        if not deduped:
+            return []
+
+        reports: List[IncidentReport] = []
+        now = datetime.now()
+        for idx, group in enumerate(deduped, start=1):
+            inc_id = f"INC-{idx:03d}"
+            synthetic_df = pd.DataFrame([
+                {
+                    "timestamp": now,
+                    "latency_ms": group.avg_latency_ms,
+                    "status_code": group.status_codes[0] if group.status_codes else 500,
+                    "message": group.sample_raw_log,
+                    "raw_line": group.sample_raw_log,
+                    "service": group.service,
+                }
+            ])
+            window = IncidentWindow(inc_id, group.service, synthetic_df)
+            window.fingerprint = group.fingerprint
+            window.normalized_template = group.normalized_template
+            window.max_latency = group.max_latency_ms
+            window.status_codes = group.status_codes or [500]
+            window.deduplicated_anomalies = [group]
+
+            report = self.diagnose_incident(
+                window,
+                force_heuristic=force_heuristic,
+                occurrence_count=group.occurrence_count,
+            )
+            reports.append(report)
+
+        return reports

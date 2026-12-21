@@ -317,15 +317,15 @@ if not incidents:
     st.info("No anomaly clusters detected with current contamination threshold. Try adjusting the slider in the sidebar.")
 else:
     force_heuristic = not use_llm_mode
-    rca_reports: List[IncidentReport] = []
-
-    with st.spinner("Synthesizing Root-Cause Diagnostics..."):
-        for inc in incidents:
-            report = rca_engine.diagnose_incident(inc, force_heuristic=force_heuristic)
-            rca_reports.append(report)
+    with st.spinner("Deduplicating anomalies & synthesizing Root-Cause Diagnostics..."):
+        rca_reports: List[IncidentReport] = rca_engine.analyze_all_incidents(
+            incidents,
+            force_heuristic=force_heuristic,
+        )
 
     for inc, report in zip(incidents, rca_reports):
         sev_class = f"severity-{report.severity.lower()}"
+        fp_short = report.fingerprint[:12] if report.fingerprint else "N/A"
         with st.expander(
             f"🚨 [{report.severity}] {inc.incident_id} — {report.incident_title} ({inc.service})",
             expanded=True,
@@ -341,7 +341,8 @@ else:
                 <div style="margin-top: 8px; margin-bottom: 8px;">
                     <span class="severity-badge {sev_class}">{report.severity}</span>
                     <span class="badge-pill">Confidence: {int(report.confidence_score * 100)}%</span>
-                    <span class="badge-pill">Cluster ID: {inc.incident_id}</span>
+                    <span class="badge-pill">Occurrences: {report.occurrence_count}x</span>
+                    <span class="badge-pill">Fingerprint: {fp_short}</span>
                     <span class="badge-pill">Peak Latency: {inc.max_latency}ms</span>
                 </div>
                 """,
