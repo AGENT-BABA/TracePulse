@@ -1,0 +1,101 @@
+{
+  "dataset": {
+    "name": "logpai/loghub BGL_2k.log",
+    "total_logs": 2000,
+    "ground_truth_anomalies": 143,
+    "anomaly_rate_pct": 7.15,
+    "note": "BGL lacks request latency_ms (set to 0.0); evaluation tests level, rolling error rate, and template rarity features."
+  },
+  "baselines": {
+    "severity_rule_error_critical": {
+      "precision": 0.362,
+      "recall": 1.0,
+      "f1": 0.5316,
+      "fpr": 0.1357,
+      "auroc": 0.9451,
+      "tp": 143,
+      "fp": 252,
+      "fn": 0,
+      "tn": 1605,
+      "flagged": 395
+    },
+    "template_rarity_top_7pct": {
+      "precision": 0.0754,
+      "recall": 0.1329,
+      "f1": 0.0962,
+      "fpr": 0.1255,
+      "auroc": 0.6971,
+      "tp": 19,
+      "fp": 233,
+      "fn": 124,
+      "tn": 1624,
+      "flagged": 252
+    }
+  },
+  "isolation_forest": {
+    "contamination_0.03": {
+      "precision": 0.3333,
+      "recall": 0.1399,
+      "f1": 0.197,
+      "fpr": 0.0215,
+      "auroc": 0.8938,
+      "tp": 20,
+      "fp": 40,
+      "fn": 123,
+      "tn": 1817,
+      "flagged": 60,
+      "inference_time_ms": 229.93
+    },
+    "contamination_0.07": {
+      "precision": 0.295,
+      "recall": 0.2867,
+      "f1": 0.2908,
+      "fpr": 0.0528,
+      "auroc": 0.8938,
+      "tp": 41,
+      "fp": 98,
+      "fn": 102,
+      "tn": 1759,
+      "flagged": 139,
+      "inference_time_ms": 253.37
+    },
+    "contamination_0.10": {
+      "precision": 0.2613,
+      "recall": 0.3636,
+      "f1": 0.3041,
+      "fpr": 0.0792,
+      "auroc": 0.8938,
+      "tp": 52,
+      "fp": 147,
+      "fn": 91,
+      "tn": 1710,
+      "flagged": 199,
+      "inference_time_ms": 292.87
+    }
+  },
+  "deduplication_and_tokens": {
+    "flagged_anomalies_c07": 139,
+    "unique_sha256_fingerprints": 55,
+    "fingerprint_reduction_pct": 60.43,
+    "vs_all_raw_logs": {
+      "raw_tokens": 78967,
+      "sent_tokens": 4605,
+      "tokens_saved": 74362,
+      "savings_pct": 94.17,
+      "estimated_raw_cost_usd": 0.011845,
+      "estimated_sent_cost_usd": 0.000691,
+      "estimated_savings_usd": 0.011154,
+      "input_cost_per_1m_usd": 0.15
+    },
+    "vs_flagged_anomalies_only": {
+      "raw_tokens": 6959,
+      "sent_tokens": 4605,
+      "tokens_saved": 2354,
+      "savings_pct": 33.83,
+      "estimated_raw_cost_usd": 0.001044,
+      "estimated_sent_cost_usd": 0.000691,
+      "estimated_savings_usd": 0.000353,
+      "input_cost_per_1m_usd": 0.15
+    }
+  }
+}

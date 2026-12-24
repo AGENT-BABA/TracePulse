@@ -2,208 +2,213 @@
 
 ![Python](https://img.shields.io/badge/Python-3.11%2B-blue?logo=python)
 ![scikit-learn](https://img.shields.io/badge/ML-Isolation%20Forest-orange?logo=scikit-learn)
-![OpenAI](https://img.shields.io/badge/LLM-Structured%20RCA-green?logo=openai)
+![Pydantic](https://img.shields.io/badge/Schema-Pydantic%20v2-e92063)
 ![Streamlit](https://img.shields.io/badge/UI-Streamlit-red?logo=streamlit)
-![Tests](https://img.shields.io/badge/Tests-20%2F20%20Passing-brightgreen?logo=pytest)
+![Tests](https://img.shields.io/badge/Tests-39%2F39%20Passing-brightgreen?logo=pytest)
+![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=github-actions)
 ![License](https://img.shields.io/badge/License-MIT-purple)
 
-**TracePulse** is an enterprise-grade, two-stage log observability and diagnostic system. It solves the critical alert fatigue problem in microservice architectures by combining high-throughput unsupervised machine learning (**Isolation Forest**) with structured large language model diagnostics (**OpenAI / OpenRouter / Vertex AI** via **Pydantic**).
+**TracePulse** is a two-stage log anomaly detection and root-cause analysis (RCA) pipeline. Instead of sending raw log streams directly to an LLM, it uses fast unsupervised ML (**Isolation Forest**), **SHA-256 template fingerprinting**, and **local PII/secret redaction** to collapse repetitive noise first — invoking an OpenAI-compatible LLM only once per unique deduplicated anomaly cluster, with strict **Pydantic** schema validation and an offline heuristic fallback.
 
-Instead of bombarding on-call engineers with hundreds of uncoordinated raw alerts, TracePulse isolates statistical anomalies, clusters them into temporal incident windows, and produces structured, actionable root-cause analysis reports within milliseconds.
+Includes a pipe-friendly **CLI** (`stdin` or file, text or JSON output), an interactive **Streamlit dashboard**, a **real-world Loghub (`BGL_2k`) benchmark**, a **50,000-log load test**, and **CI automation**.
 
 ---
 
-## Architecture Overview
+## Architecture
 
 ```mermaid
 flowchart TD
-    subgraph Ingestion ["Stage 0: Ingestion & Telemetry"]
-        A["Raw Microservice Logs / API Streams"] --> B["Log Parser & Normalizer"]
+    subgraph Ingest["Stage 0: Multi-Format Ingestion"]
+        A["JSON Logs / Pipe-Delimited Logs / stdin"] --> B["Parser + Multi-Line Traceback Grouper"]
     end
 
-    subgraph FeatureEngineering ["Stage 1: Feature Engineering"]
-        B --> C1["Point Features: Latency, Status, Severity"]
-        B --> C2["Rolling Window Aggregations: Trailing 20 Error Rates & Means"]
-        B --> C3["Message Template Rarity: Inverse Frequency Mining"]
-        B --> C4["Latency Z-Score per Microservice"]
-        C1 & C2 & C3 & C4 --> D["StandardScaler Feature Matrix"]
+    subgraph Features["Stage 1: Vectorized Feature Engineering"]
+        B --> C1["Latency, Status Error Flag, Severity Score"]
+        B --> C2["Per-Service Rolling Error Rate & Latency Mean (w=20)"]
+        B --> C3["Per-Service Latency Z-Score & Template Rarity"]
+        C1 & C2 & C3 --> D["StandardScaler Feature Matrix"]
     end
 
-    subgraph MLAnomalyDetection ["Stage 2: Unsupervised Anomaly Detection"]
-        D --> E["Isolation Forest Ensemble (n=150, Contamination=0.03)"]
-        E --> F["Decision Function & Inverted Anomaly Severity Scoring"]
-        F --> G{"Is Anomaly?"}
-        G -- "No" --> H["Normal Baseline Telemetry"]
-        G -- "Yes" --> I["Flagged Outlier Events"]
+    subgraph ML["Stage 2: Unsupervised Anomaly Detection"]
+        D --> E["Isolation Forest (n_estimators=150, contamination tunable)"]
+        E --> F["Normalized Anomaly Severity (0.0 - 1.0)"]
     end
 
-    subgraph IncidentClustering ["Stage 3: Deduplication & Window Clustering"]
-        I --> J["60-Second Sliding Window Grouper by Service"]
-        J --> K["Grouped Incident Clusters (INC-001, INC-002, INC-003)"]
+    subgraph Dedup["Stage 3: Clustering, Fingerprinting & Privacy"]
+        F --> G["60s Temporal Window Grouper per Service"]
+        G --> H["Token Normalization (<TS>, <UUID>, <IP>, <HEX>, <NUM>)"]
+        H --> I["SHA-256 Fingerprinting + Occurrence Counting"]
+        I --> J["Local PII & Secret Redactor (Keys, JWTs, Emails, SSNs)"]
     end
 
-    subgraph LLM_RCA ["Stage 4: Root-Cause Analysis Engine"]
-        K --> L{"LLM API Configured?"}
-        L -- "Yes" --> M["OpenAI / OpenRouter Structured Outputs (Pydantic Schema)"]
-        L -- "No / Failure" --> N["Deterministic Rule-Based Fallback Engine"]
-        M --> O["IncidentReport: Title, Severity, Root Cause, Remediation"]
-        N --> O
+    subgraph RCA["Stage 4: Structured RCA Engine"]
+        J --> K{"API Key Configured & Live Mode?"}
+        K -- "Yes" --> L["OpenAI-Compatible LLM (Pydantic IncidentReport + Untrusted-Data Delimiters)"]
+        K -- "No / API Error" --> M["Deterministic Offline Heuristic Fallback"]
     end
 
-    subgraph Dashboard ["Stage 5: Observability Dashboard"]
-        O & H & I --> P["Streamlit Web UI"]
-        P --> Q["Interactive Altair Telemetry Timeline"]
-        P --> R["Collapsible SRE Incident Cards"]
-        P --> S["Filterable Telemetry Explorer & CSV Export"]
+    subgraph Out["Stage 5: Interfaces"]
+        L & M --> N["Streamlit Dashboard (Altair Timeline, Cards, CSV Export)"]
+        L & M --> O["CLI (text / JSON for piping to jq)"]
     end
 ```
 
 ---
 
-## Key Features
+## Key Engineering Highlights
 
-1. **Synthetic Data Engine with Realistic Fault Injections:**
-   - Out-of-the-box generator creating ~1,500 normal microservice logs (~97%) and 3 distinct incident clusters (~3%):
-     - **Database Connection Pool Exhaustion:** `order-api`, 503 errors, HikariCP timeout, latency spikes up to 8,000ms.
-     - **Credential Stuffing / Auth Spike:** `auth-service`, 401 burst, rapid unauthorized login attempts from suspicious IPs.
-     - **Memory Leak / JVM Heap Exhaustion:** `payment-gateway`, rising latency degradation terminating in `OutOfMemoryError: Java heap space`.
-
-2. **High-Performance Vectorized Feature Engineering:**
-   - Rolling error rate (trailing 20 logs per microservice).
-   - Rolling response time mean (trailing 20 logs per microservice).
-   - Vectorized service-level response time Z-scores.
-   - Message template rarity scoring (log-frequency penalty on normalized message templates).
-
-3. **High-Throughput Unsupervised Anomaly Detection:**
-   - `sklearn.ensemble.IsolationForest` with customizable contamination and estimator counts.
-   - Sub-250ms inference time across 1,500+ records and > 12,000 logs/sec throughput on 50,000-log batches.
-   - Inverted severity normalization mapping raw decision functions to intuitive [0.0, 1.0] severity scores.
-
-4. **Incident Deduplication & Window Clustering:**
-   - Prevents redundant LLM calls by grouping contiguous anomalies within a 60-second temporal window per service.
-   - Condenses 45+ anomalous records into distinct, high-signal incidents (**93.3% alert noise reduction**).
-
-5. **Pydantic-Enforced LLM Root-Cause Diagnostics:**
-   - Strict `IncidentReport` schema:
-     - `incident_title`: Concise incident heading
-     - `severity`: `LOW`, `MEDIUM`, `HIGH`, or `CRITICAL`
-     - `root_cause`: Technical failure mechanism explanation
-     - `affected_components`: Impacted services, databases, proxies, queues
-     - `remediation_steps`: Exactly 3 prioritized, concrete engineering interventions
-     - `confidence_score`: Diagnostic confidence metric
-   - Zero-crash fallback engine: gracefully defaults to deterministic heuristic diagnostics when offline or without an API key.
+1. **JSON + Regex Parsing with Multi-Line Traceback Grouping (`src/parser.py`)**
+   - Attempts structured JSON parsing per line first (handles `timestamp`/`ts`/`@timestamp`, `level`/`severity`, `service`/`app`, `latency_ms`/`duration_ms`, `status_code`, `message`, nested `error`/`stack`/`traceback`), falling back to compiled regex parsing for pipe-delimited logs.
+   - Attaches Python `Traceback (most recent call last):` blocks, indented frames, JVM `at ...` traces, and `Caused by:` chains to their parent log entry so a single crash is scored once instead of producing false anomalies per stack frame.
+2. **Vectorized Feature Engineering & Anomaly Detection (`src/parser.py`, `src/detector.py`)**
+   - Computes 7 features: `latency_ms`, `is_error`, `severity_score`, `rolling_error_rate` (20-log window per service), `rolling_latency_mean`, per-service `latency_zscore`, and inverse log-frequency `template_rarity`.
+   - Template normalization runs over unique messages only; rolling metrics and z-scores use pandas `groupby().transform()`.
+3. **SHA-256 Anomaly Fingerprinting & Token Savings (`src/rca_engine.py`)**
+   - Normalizes dynamic tokens (`<TS>`, `<UUID>`, `<IP>`, `<HEX>`, entity IDs, `<NUM>`) and computes a deterministic SHA-256 fingerprint.
+   - Groups identical anomalies across windows with their occurrence count and a sample raw log so the LLM is invoked **at most once per unique fingerprint**.
+4. **Local PII/Secret Redaction & Prompt-Injection Defense (`src/sanitizer.py`, `src/rca_engine.py`)**
+   - Scrubs Bearer tokens, JWTs, common API keys (`sk-`, `ghp_`, `xox*`, `AKIA`, `AIza`), `password=`/`secret=`/`api_key=` assignments, emails, SSNs, and card-like digit sequences locally before any payload leaves the host (optional IPv4 redaction toggle/flag).
+   - Wraps raw log samples inside `<untrusted_log_telemetry>` delimiters and instructs the LLM to treat log contents strictly as untrusted data.
+5. **Pydantic-Validated Structured Outputs + Offline Fallback (`src/rca_engine.py`)**
+   - Validates LLM responses against `IncidentReport` (`incident_title`, `severity`, `root_cause`, `affected_components`, 3 `remediation_steps`, `confidence_score`, `fingerprint`, `occurrence_count`, `pii_redactions`).
+   - Falls back cleanly to a deterministic rule-based analyzer when no API key is configured, on timeouts/429s, or on malformed JSON responses. *(Note: the heuristic fallback matches common demo patterns like HikariPool saturation, 401 bursts, and JVM OOM; novel production errors require live LLM mode.)*
 
 ---
 
-## Directory Structure
+## Real-World Benchmark: Loghub `BGL_2k.log`
 
-```text
-TracePulse/
-├── .env.example              # API_KEY, BASE_URL, MODEL_NAME template
-├── .gitignore                # Python, Streamlit, .env, and OS ignore rules
-├── requirements.txt          # Minimal production & test dependencies
-├── README.md                 # Architecture, setup guide, and benchmark metrics
-├── data/
-│   └── sample_logs.log       # Generated realistic microservice logs
-├── src/
-│   ├── __init__.py
-│   ├── log_generator.py      # Synthetic log generator with realistic failure injections
-│   ├── parser.py             # Regex parser + rolling-window & template-rarity feature engineering
-│   ├── detector.py           # Isolation Forest training, scoring & severity profiling
-│   └── rca_engine.py         # 60s temporal clustering & Pydantic-powered LLM RCA
-├── tests/
-│   ├── __init__.py
-│   ├── test_edge_cases.py    # Hostile inputs, zero-variance, flood, and LLM failure resilience
-│   ├── test_ui.py            # Headless Streamlit AppTest dashboard integration suite
-│   └── test_load.py          # 50,000-log load benchmark & memory stability assertions
-└── app.py                    # Interactive Streamlit dashboard
-```
+Evaluated via `python benchmarks/evaluate_loghub.py` on **2,000 real IBM BlueGene/L supercomputer logs** (`logpai/loghub`, **143 ground-truth anomalies / 7.15%**) — comparing TracePulse's `IsolationForest` against two simple baselines. Because BGL does not contain HTTP request latency, `latency_ms` is set to `0.0`, testing severity, rolling error rate, and template rarity features directly.
+
+| Method | Precision | Recall | F1 | FPR | AUROC | Flagged |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Rule (`ERROR`/`CRITICAL`)** | 0.362 | **1.000** | **0.532** | 0.136 | **0.945** | 395 |
+| **Template Rarity (top 7%)** | 0.075 | 0.133 | 0.096 | 0.126 | 0.697 | 252 |
+| **IsolationForest (`c=0.03`)** | 0.333 | 0.140 | 0.197 | **0.021** | 0.894 | 60 |
+| **IsolationForest (`c=0.07`)** | 0.295 | 0.287 | 0.291 | 0.053 | 0.894 | 139 |
+| **IsolationForest (`c=0.10`)** | 0.261 | 0.364 | 0.304 | 0.079 | 0.894 | 199 |
+
+**Key findings (and honest trade-offs):**
+- **Template rarity alone is weak** (`0.096` F1, `0.697` AUROC) — confirming that *statistically rare does not equal operationally critical*.
+- **Explicit severity rules beat unsupervised ML on recall** (`1.000` vs `0.287`) on BGL because BGL's human labels correlate heavily with severity tags — *at the cost of a 2.6× higher false-positive rate* (`13.6%` vs `5.3%`, flagging 395 vs 139 rows).
+- **Deduplication drives massive LLM savings:** On the 139 anomalies flagged at `c=0.07`, SHA-256 fingerprinting collapsed **139 logs → 55 unique fingerprints (60.43% fewer LLM calls)**.
+- **Estimated token reduction** (~4 chars/token heuristic):
+  - vs. **all 2,000 raw logs:** `78,967 → 4,605` tokens (**94.17% saved**)
+  - vs. **flagged anomalies only:** `6,959 → 4,605` tokens (**33.83% saved**)
 
 ---
 
-## Quickstart & Setup Guide
+## High-Volume Load Benchmark (50,160 Synthetic Logs)
 
-### 1. Prerequisites
-- Python 3.11+
-- Virtual environment (recommended)
+Measured on local workstation hardware via `pytest -v -s tests/test_load.py` (`tracemalloc` peak heap tracking):
 
-### 2. Installation
-Clone the repository and install dependencies:
+| Pipeline Stage | Latency | Throughput | SLA |
+| :--- | ---: | ---: | :--- |
+| 1. Log Parsing (JSON fast-path + regex) | 1.143s | 43,883 logs/s | — |
+| 2. Feature Engineering & Scaling | 1.460s | 34,364 logs/s | — |
+| *Combined Parse + Features* | *2.603s* | *19,272 logs/s* | Pass (< 3.0s) |
+| 3. `IsolationForest` (Fit + Predict) | 1.738s | 28,864 logs/s | Pass (< 2.0s) |
+| 4. Incident Clustering, Fingerprinting, Redaction & RCA | 0.562s | 89,277 logs/s | Pass (< 1.0s) |
+| **Total End-to-End Pipeline** | **4.902s** | **10,231.8 logs/s** | **Pass (< 6.0s)** |
+| Peak Traced Heap Memory | **30.84 MB** | Stable over 5 batches | Pass (< 25 MB growth) |
+
+*Note: On the default 1,549-line synthetic dataset (`data/sample_logs.log`), all 3 injected failure clusters (DB pool saturation, 401 auth burst, JVM OOM) are detected and grouped into 3 incidents; those synthetic results are used only for smoke verification, not as accuracy claims.*
+
+---
+
+## Architectural Trade-Offs & Limitations
+
+- **Why Isolation Forest has limits on logs:** Unsupervised outlier scoring conflates *uncommon* with *broken*, requires tuning `contamination`, and is sensitive to baseline drift after deployments or traffic shifts. On systems with strong latency/status signals it is useful alongside rules; on text-only logs, explicit severity rules can outperform it on recall (as shown in the `BGL_2k` benchmark above).
+- **Batch-only & single-node:** Currently processes uploaded files or `stdin` in memory via `pandas`. It is not a streaming daemon and does not correlate across metrics, distributed traces, Kubernetes events, or Git deploy history.
+- **Approximate token counter:** Uses a deterministic `len(text) / 4` heuristic rather than `tiktoken` to keep dependencies lightweight.
+- **How I would evolve this for production scale:** Replace in-memory batch ingestion with OpenTelemetry Collector → Kafka/Redpanda → streaming template mining (e.g., Drain3) + ClickHouse/Loki/Parquet storage; pair deterministic alert rules with supervised/feedback-tuned scoring; and replace single-shot LLM calls with a read-only agentic investigator querying live metrics, traces, and recent deploys.
+
+---
+
+## Quickstart
+
+### 1. Install
 ```bash
-git clone https://github.com/your-username/TracePulse.git
+git clone https://github.com/AGENT-BABA/TracePulse.git
 cd TracePulse
 python -m venv .venv
 
-# On Windows:
+# Windows (PowerShell):
 .venv\Scripts\Activate.ps1
-# On Linux/macOS:
+# Linux / macOS:
 source .venv/bin/activate
 
 pip install -r requirements.txt
 ```
 
-### 3. Configure Environment Variables (Optional)
-Copy `.env.example` to `.env`:
-```bash
-cp .env.example .env
-```
-Populate your API credentials if you wish to use live LLM diagnostics (works with OpenAI, OpenRouter, Vertex AI, or local Ollama endpoints):
+### 2. Optional LLM Configuration
+Copy `.env.example` to `.env` and fill in any OpenAI-compatible endpoint (OpenAI, OpenRouter, or local Ollama):
 ```env
 OPENAI_API_KEY=sk-your-api-key
 OPENAI_BASE_URL=https://api.openai.com/v1
 OPENAI_MODEL_NAME=gpt-4o-mini
 ```
-> *Note: If no API key is provided, TracePulse automatically activates its deterministic heuristic engine. The application is 100% operational offline!*
+Without an API key, TracePulse runs in offline deterministic heuristic mode.
 
-### 4. Generate Sample Logs
-Run the synthetic log generator to populate `data/sample_logs.log`:
+### 3. CLI Usage (Pipe-Friendly)
 ```bash
-python src/log_generator.py
+# Analyze a log file (text summary)
+python -m src.cli data/sample_logs.log
+
+# Output structured JSON (pipeable to jq)
+python -m src.cli data/sample_logs.log --format json --contamination 0.03
+
+# Read directly from stdin with strict IP redaction
+cat app.log | python -m src.cli - --redact-ips
+
+# Enable configured live LLM endpoint
+python -m src.cli data/sample_logs.log --llm
 ```
 
-### 5. Run the Automated Test Suite
-Execute the 20-test automated suite (edge cases, UI, and load benchmark):
-```bash
-pytest -v -s
-```
-
-### 6. Launch the Streamlit Dashboard
+### 4. Streamlit Dashboard
 ```bash
 streamlit run app.py
 ```
-Open your browser at `http://localhost:8501`.
+
+### 5. Tests & Real-World Benchmark
+```bash
+pytest -v -s
+python benchmarks/evaluate_loghub.py
+```
 
 ---
 
-## ⚡ High-Volume Load Benchmark (50,160 Logs)
+## Repository Structure
 
-Tested on local workstation hardware via automated benchmark harness (`tests/test_load.py`):
-
-| Pipeline Stage | Latency | Processing Throughput | SLA Status |
-| :--- | :--- | :--- | :--- |
-| **1. Log Line Regex Parsing** | **0.939s** | **53,434 logs/sec** | ✅ Passed (< 3.0s) |
-| **2. Feature Engineering & Scaling** | **1.392s** | **36,046 logs/sec** | ✅ Passed (< 3.0s) |
-| *-> Combined Parsing & Features* | *2.330s* | *21,525 logs/sec* | ✅ Passed (< 3.0s) |
-| **3. Isolation Forest (Fit + Inference)** | **1.513s** | **33,158 logs/sec** | ✅ Passed (< 2.0s) |
-| **4. Incident Clustering & Heuristic RCA** | **0.316s** | **158,936 logs/sec** | ✅ Passed (< 1.0s) |
-| **TOTAL PIPELINE END-TO-END** | **4.159s** | **12,061.8 logs/sec** | ✅ **Passed (< 6.0s SLA)** |
-| **Peak Heap Memory Usage** | **30.42 MB** | Steady across 5 batches | ✅ No leaks (< 25 MB growth) |
-
----
-
-## Benchmark & Resume Metrics
-
-| Metric | Result | Benchmark Context |
-| :--- | :--- | :--- |
-| **Alert Noise Reduction** | **93.3%** | 45+ anomalous logs condensed into 3 discrete incident clusters |
-| **End-to-End Throughput** | **12,060+ logs/sec** | Sustained processing across 50,000+ unparsed log streams |
-| **ML Inference Latency** | **~175ms (1.5k logs) / 1.51s (50k logs)** | Isolation Forest training + scoring with $O(n)$ feature vectorization |
-| **Anomaly Precision / Recall** | **100% on Synthetic Clusters** | Captured all 3 distinct fault types (DB pool, auth burst, JVM OOM) without false negatives |
-| **RCA Processing Time** | **< 2.5s (LLM) / < 5ms (Heuristic)** | Rapid root-cause synthesis with strict Pydantic JSON validation |
-| **Operational Uptime** | **100% Zero-Crash Guarantee** | Seamless fallback mode protects against LLM rate limits, network timeouts, and missing API keys |
-| **Test Coverage** | **20 / 20 Automated Tests Passing** | Edge cases, zero-variance streams, headless Streamlit UI, and load benchmarks |
-
----
+```text
+TracePulse/
+├── .github/workflows/ci.yml      # GitHub Actions CI (Python 3.11 & 3.12)
+├── .env.example                  # LLM endpoint configuration template
+├── LICENSE                       # MIT License
+├── requirements.txt              # Runtime + pytest dependencies
+├── README.md                     # Architecture, benchmarks, trade-offs & usage
+├── INTERVIEW_PREP.md             # Deep study guide & Backend / AI-ML interview Q&A
+├── app.py                        # Interactive Streamlit dashboard
+├── benchmarks/
+│   ├── evaluate_loghub.py        # BGL_2k evaluation vs. rule & rarity baselines
+│   └── results.json              # Saved reproducible benchmark metrics
+├── data/
+│   ├── sample_logs.log           # Default synthetic microservice logs
+│   └── bgl_2k.log                # Cached logpai/loghub BGL_2k dataset
+├── src/
+│   ├── __init__.py
+│   ├── cli.py                    # Pipe-friendly CLI (file/stdin, text/json)
+│   ├── log_generator.py          # Synthetic log generator (3 injected fault clusters)
+│   ├── parser.py                 # JSON + regex parser, traceback grouper, features
+│   ├── detector.py               # Isolation Forest scoring & latency profiling
+│   ├── sanitizer.py              # Local PII/secret redaction & token estimation
+│   └── rca_engine.py             # Windowing, SHA-256 fingerprinting & Pydantic RCA
+└── tests/
+    ├── test_edge_cases.py        # Empty, corrupted, single-row, flood & LLM errors
+    ├── test_load.py              # 50k-log throughput & memory stability benchmark
+    ├── test_parser_and_dedup.py  # JSON, tracebacks, regex fallback & fingerprinting
+    ├── test_sanitizer_and_cli.py # PII scrubbing, prompt-injection defense & CLI
+    └── test_ui.py                # Headless Streamlit AppTest checks
+```
 
 ## License
-MIT License. Feel free to use and adapt this project for research or production monitoring.
+MIT License — see [LICENSE](LICENSE).

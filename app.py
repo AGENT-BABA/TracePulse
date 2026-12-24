@@ -26,7 +26,7 @@ from dotenv import load_dotenv
 from src.detector import LogAnomalyDetector
 from src.log_generator import SyntheticLogGenerator
 from src.parser import LogParser
-from src.rca_engine import IncidentGrouper, IncidentReport, RCAEngine
+from src.rca_engine import IncidentGrouper, IncidentReport, RCAEngine, summarize_llm_efficiency
 
 load_dotenv()
 
@@ -140,7 +140,7 @@ data_source = st.sidebar.radio(
 raw_log_content = ""
 if data_source == "Use Generated Demo Logs":
     col_reg1, col_reg2 = st.sidebar.columns([1, 1])
-    if col_reg1.button("🔄 Regenerate", use_container_width=True, help="Generate fresh baseline logs and randomized anomaly clusters"):
+    if col_reg1.button("🔄 Regenerate", width="stretch", help="Generate fresh baseline logs and randomized anomaly clusters"):
         with st.spinner("Generating fresh logs..."):
             raw_log_content = load_or_generate_logs(force_generate=True)
             st.sidebar.success("New logs generated!")
@@ -176,9 +176,20 @@ n_estimators = st.sidebar.slider(
     help="Number of isolation trees in ensemble",
 )
 
-# 3. LLM RCA Configuration
-st.sidebar.subheader("3. RCA Engine Configuration")
-rca_engine = RCAEngine()
+# 3. LLM RCA & Privacy Configuration
+st.sidebar.subheader("3. RCA Engine & Privacy")
+redact_pii = st.sidebar.toggle(
+    "Redact PII / Secrets before LLM",
+    value=True,
+    help="Scrubs API keys, Bearer tokens, JWTs, passwords, emails, SSNs, and card-like numbers locally",
+)
+redact_ips = st.sidebar.toggle(
+    "Also Redact IPv4 Addresses",
+    value=False,
+    help="Replaces IPv4 addresses with <REDACTED_IP> before RCA",
+    disabled=not redact_pii,
+)
+rca_engine = RCAEngine(redact_pii=redact_pii, redact_ips=redact_ips)
 has_api_key = rca_engine.is_api_configured()
 
 use_llm_mode = st.sidebar.toggle(
@@ -200,10 +211,10 @@ st.sidebar.markdown(
     """
     <div style='font-size: 0.78rem; color: #94a3b8;'>
     <b>Architecture:</b><br/>
-    Stage 1: Regex Parser & Rolling Features<br/>
-    Stage 2: Isolation Forest Anomaly Detection<br/>
-    Stage 3: 60s Sliding Window Incident Clustering<br/>
-    Stage 4: Pydantic Structured LLM Root-Cause Analysis
+    Stage 1: JSON/Regex Parser & Traceback Grouping<br/>
+    Stage 2: Vectorized Features & Isolation Forest<br/>
+    Stage 3: 60s Clustering & SHA-256 Fingerprinting<br/>
+    Stage 4: PII-Redacted Pydantic LLM RCA (+ Heuristic Fallback)
     </div>
     """,
     unsafe_allow_html=True,
@@ -308,7 +319,7 @@ base_chart = (
     .interactive()
 )
 
-st.altair_chart(base_chart, use_container_width=True)
+st.altair_chart(base_chart, width="stretch")
 
 # ---------------- Incident Root-Cause Analysis (RCA) Cards ----------------
 st.subheader(f"🔍 Root-Cause Analysis Incidents ({len(incidents)} Discovered)")
@@ -322,10 +333,27 @@ else:
             incidents,
             force_heuristic=force_heuristic,
         )
+    efficiency = summarize_llm_efficiency(
+        raw_lines=df_results["raw_line"].tolist(),
+        incidents=incidents,
+        reports=rca_reports,
+    )
+    st.caption(
+        f"💰 **LLM Efficiency:** {efficiency['unique_fingerprints']} unique SHA-256 fingerprints "
+        f"({efficiency['llm_calls_saved']:,} redundant calls avoided) · "
+        f"Est. **{efficiency['savings_pct']}% token reduction** "
+        f"({efficiency['raw_tokens']:,} → {efficiency['sent_tokens']:,} tokens) · "
+        f"**{efficiency['pii_redactions']}** PII/secret tokens redacted locally"
+    )
 
     for inc, report in zip(incidents, rca_reports):
         sev_class = f"severity-{report.severity.lower()}"
         fp_short = report.fingerprint[:12] if report.fingerprint else "N/A"
+        redaction_pill = (
+            f'<span class="badge-pill">PII Redacted: {report.pii_redactions}</span>'
+            if report.pii_redactions > 0
+            else ""
+        )
         with st.expander(
             f"🚨 [{report.severity}] {inc.incident_id} — {report.incident_title} ({inc.service})",
             expanded=True,
@@ -344,6 +372,7 @@ else:
                     <span class="badge-pill">Occurrences: {report.occurrence_count}x</span>
                     <span class="badge-pill">Fingerprint: {fp_short}</span>
                     <span class="badge-pill">Peak Latency: {inc.max_latency}ms</span>
+                    {redaction_pill}
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -364,7 +393,7 @@ else:
                 snippet_df = inc.logs[
                     ["timestamp_str", "level", "service", "endpoint", "latency_ms", "status_code", "message"]
                 ]
-                st.dataframe(snippet_df, use_container_width=True, hide_index=True)
+                st.dataframe(snippet_df, width="stretch", hide_index=True)
 
 # ---------------- Raw Data Explorer Table ----------------
 st.subheader("📋 Filterable Telemetry Explorer")
@@ -401,7 +430,7 @@ display_cols = [
 
 st.dataframe(
     filtered_df[display_cols],
-    use_container_width=True,
+    width="stretch",
     hide_index=True,
 )
 
